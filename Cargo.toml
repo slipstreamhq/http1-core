@@ -1,0 +1,16 @@
+[package]
+name         = "http1-core"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "Apache-2.0 OR MIT"
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+repository   = "https://github.com/slipstreamhq/http1-core"
+readme       = "README.md"
+description  = "Pure-Rust, zero-dependency #![no_std] + alloc, #![forbid(unsafe_code)] sans-IO HTTP/1.1 core: strict URL parser (S3 dot-segment preserving), header/CRLF injection validation, streaming response & chunked decoder, server request-head parser, binary-safe HttpResponse, query helpers, and RFC 9110 HTTP Date parser."
+keywords     = ["http", "http1", "sans-io", "no-std", "parser"]
+categories   = ["network-programming", "no-std", "parsing", "web-programming::http-client", "web-programming::http-server"]
+
+[features]
+default = ["std"]
+std     = []
