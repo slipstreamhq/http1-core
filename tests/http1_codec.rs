@@ -1,6 +1,8 @@
 use http1_core::{
-    ChunkedBodyDecoder, Http1Error, Http1ResponseDecoder, HttpResponse, OwnedHttpRequest,
-    ParsedUrl, encode_request, encode_request_head, encode_response, escape_json_str,
+    BodyFrame, ChunkedBodyDecoder, ChunkedBodyEncoder, HeaderMap, Http1BodyDecoder, Http1Error,
+    Http1ResponseDecoder, HttpResponse, LocalHttpFuture, MAX_HEADERS, OwnedHttpRequest, ParsedUrl,
+    PortableMiddleware, PortableNext, PortableRouter, RouteContext, RoutePattern,
+    SendPortableRouter, encode_request, encode_request_head, encode_response, escape_json_str,
     find_header_end, has_header_truthy, header_value, parse_content_length,
     parse_http_date_unix_secs, parse_ipv4_octets, parse_query_param, parse_query_usize,
     parse_request_head, push_u64_ascii, should_keep_alive,
@@ -304,6 +306,7 @@ fn shared_http_response_json_escaping_wire_encoding_and_dates() {
         method: String::from("GET"),
         path: String::from("/items"),
         raw_path: String::from("/items?page=3"),
+        headers: HeaderMap::new(),
         body: b"bin\xFF".to_vec(),
     };
     assert_eq!(owned.body_str(), None);
@@ -358,6 +361,9 @@ fn deterministic_hostile_fuzz_never_panics() {
             let _ = ParsedUrl::parse(s);
             let _ = parse_http_date_unix_secs(s);
             let _ = parse_content_length(s);
+            let _ = HeaderMap::parse_raw_head(s);
+            let _ = HeaderMap::parse_raw_head_lossy(s);
+            let _ = RoutePattern::parse(s);
         }
         let _ = parse_request_head(&buf);
 
@@ -368,5 +374,221 @@ fn deterministic_hostile_fuzz_never_panics() {
             let _ = dec.feed(&buf[mid..]);
         }
         let _ = dec.finish_eof();
+
+        let mut body_dec = Http1BodyDecoder::chunked(256);
+        let mut raw_copy = buf.clone();
+        let _ = body_dec.feed(&mut raw_copy);
+        let _ = body_dec.finish_eof();
     }
+}
+
+fn block_on_ready<F: core::future::Future>(fut: F) -> F::Output {
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut = pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("expected synchronous ready future in http1-core unit test"),
+    }
+}
+
+#[test]
+fn header_map_validation_multi_value_and_response_wire_smuggling_guard() {
+    let mut map = HeaderMap::new();
+    map.try_insert("X-Trace-Id", "abc-123").unwrap();
+    assert_eq!(map.get("x-trace-id"), Some("abc-123"));
+    map.try_append("Set-Cookie", "a=1").unwrap();
+    map.try_append("set-cookie", "b=2").unwrap();
+    let cookies: Vec<&str> = map.get_all("Set-Cookie").collect();
+    assert_eq!(cookies, vec!["a=1", "b=2"]);
+
+    // CRLF and invalid token injection rejected fail-closed.
+    assert!(map.try_insert("Bad\r\nHeader", "v").is_err());
+    assert!(map.try_insert("X-Ok", "v\r\nInjected: 1").is_err());
+
+    // Cap enforcement.
+    let mut full = HeaderMap::new();
+    for i in 0..MAX_HEADERS {
+        full.try_append(format!("X-H-{i}"), "1").unwrap();
+    }
+    assert!(matches!(
+        full.try_append("X-Overflow", "1"),
+        Err(Http1Error::HeaderTooLarge { .. })
+    ));
+
+    // Response wire encoding emits safe extra headers and strips framing smuggling headers.
+    let mut resp = HttpResponse::ok_text("hello")
+        .try_with_header("ETag", "\"v1\"")
+        .unwrap()
+        .try_with_header("Cache-Control", "public, max-age=60")
+        .unwrap();
+    resp.headers.try_insert("Content-Length", "9999").unwrap();
+    resp.headers.try_insert("Transfer-Encoding", "chunked").unwrap();
+    let mut wire = Vec::new();
+    resp.encode_wire(true, &mut wire);
+    let s = core::str::from_utf8(&wire).unwrap();
+    assert!(s.contains("Content-Length: 5\r\n"));
+    assert!(!s.contains("Content-Length: 9999"));
+    assert!(!s.contains("Transfer-Encoding: chunked"));
+    assert!(s.contains("ETag: \"v1\"\r\n"));
+    assert!(s.contains("Cache-Control: public, max-age=60\r\n"));
+    assert!(!s.contains("Cache-Control: no-store"));
+}
+
+#[test]
+fn streaming_chunked_encoder_and_body_decoder_preserve_trailers_and_pipeline() {
+    let mut wire = Vec::new();
+    ChunkedBodyEncoder::encode_chunk(b"", &mut wire); // empty slice must be ignored
+    assert!(wire.is_empty());
+    ChunkedBodyEncoder::encode_chunk(b"hello ", &mut wire);
+    ChunkedBodyEncoder::encode_chunk(b"world", &mut wire);
+
+    // Forbidden trailer rejected.
+    let mut bad_trailers = HeaderMap::new();
+    bad_trailers.try_insert("Content-Length", "0").unwrap();
+    assert!(ChunkedBodyEncoder::encode_final_chunk_with_trailers(&bad_trailers, &mut wire).is_err());
+
+    // Valid trailer + pipelined next request bytes.
+    let mut trailers = HeaderMap::new();
+    trailers.try_insert("X-Checksum", "crc32c-ok").unwrap();
+    ChunkedBodyEncoder::encode_final_chunk_with_trailers(&trailers, &mut wire).unwrap();
+    let pipelined = b"GET /next HTTP/1.1\r\n\r\n";
+    wire.extend_from_slice(pipelined);
+
+    // Feed 1 byte at a time into Http1BodyDecoder.
+    let mut dec = Http1BodyDecoder::chunked(1024);
+    let mut buf = Vec::new();
+    let mut payload = Vec::new();
+    let mut got_trailers = None;
+    let mut got_end = false;
+    for &b in &wire {
+        buf.push(b);
+        for frame in dec.feed(&mut buf).unwrap() {
+            match frame {
+                BodyFrame::Data(chunk) => payload.extend_from_slice(&chunk),
+                BodyFrame::Trailers(t) => got_trailers = Some(t),
+                BodyFrame::End => got_end = true,
+            }
+        }
+    }
+    assert!(got_end);
+    assert!(dec.is_complete());
+    assert_eq!(payload, b"hello world");
+    assert_eq!(dec.bytes_decoded(), 11);
+    assert_eq!(
+        got_trailers.as_ref().and_then(|t| t.get("x-checksum")),
+        Some("crc32c-ok")
+    );
+    // Pipelined bytes remain untouched in `buf`.
+    assert_eq!(buf, pipelined);
+
+    // Fixed-length streaming + EOF truncation failure.
+    let mut fixed = Http1BodyDecoder::fixed_length(5, 16).unwrap();
+    let mut partial = b"abc".to_vec();
+    assert_eq!(
+        fixed.feed(&mut partial).unwrap(),
+        vec![BodyFrame::Data(b"abc".to_vec())]
+    );
+    assert!(matches!(fixed.finish_eof(), Err(Http1Error::Incomplete)));
+    let mut rest = b"deEXTRA".to_vec();
+    assert_eq!(
+        fixed.feed(&mut rest).unwrap(),
+        vec![BodyFrame::Data(b"de".to_vec()), BodyFrame::End]
+    );
+    assert_eq!(rest, b"EXTRA");
+}
+
+#[test]
+fn portable_router_and_send_router_precedence_nesting_middleware_head_and_405() {
+    use core::cell::RefCell;
+
+    struct TraceMw(&'static str);
+    impl PortableMiddleware<RefCell<Vec<String>>> for TraceMw {
+        fn handle<'a>(
+            &'a self,
+            ctx: RouteContext,
+            state: &'a RefCell<Vec<String>>,
+            next: PortableNext<'a, RefCell<Vec<String>>>,
+        ) -> LocalHttpFuture<'a> {
+            let tag = self.0;
+            Box::pin(async move {
+                state.borrow_mut().push(format!("before:{tag}"));
+                let mut resp = next.run(ctx).await;
+                state.borrow_mut().push(format!("after:{tag}"));
+                let _ = resp.headers.try_append("X-Mw", tag);
+                resp
+            })
+        }
+    }
+
+    let api = PortableRouter::<RefCell<Vec<String>>>::new()
+        .get("/items/special", |_ctx, _st| async {
+            HttpResponse::ok_text("static-special")
+        })
+        .get("/items/:id", |ctx, _st| async move {
+            let id = ctx.param("id").unwrap_or("?");
+            HttpResponse::ok_text(format!("param:{id}"))
+        })
+        .post("/items", |ctx, _st| async move {
+            HttpResponse::created_json(format!("{{\"body\":\"{}\"}}", ctx.body_str().unwrap_or("")))
+        })
+        .get("/files/*rest", |ctx, _st| async move {
+            HttpResponse::ok_text(format!("wild:{}", ctx.param("rest").unwrap_or("")))
+        });
+
+    let router = PortableRouter::new()
+        .nest("/v1", api)
+        .layer(TraceMw("outer"))
+        .layer(TraceMw("inner"));
+
+    let state = RefCell::new(Vec::new());
+
+    // Static route beats :param regardless of path.
+    let resp = block_on_ready(router.dispatch(OwnedHttpRequest::new("GET", "/v1/items/special", Vec::new()), &state));
+    assert_eq!(resp.status, "200 OK");
+    assert_eq!(resp.body, b"static-special");
+    assert_eq!(
+        *state.borrow(),
+        vec!["before:outer", "before:inner", "after:inner", "after:outer"]
+    );
+    let mw_hdrs: Vec<&str> = resp.headers.get_all("x-mw").collect();
+    assert_eq!(mw_hdrs, vec!["inner", "outer"]);
+
+    // Param extraction + trailing slash normalization.
+    let resp_param = block_on_ready(router.dispatch(OwnedHttpRequest::new("GET", "/v1/items/42/", Vec::new()), &state));
+    assert_eq!(resp_param.body, b"param:42");
+
+    // Wildcard matching.
+    let resp_wild = block_on_ready(router.dispatch(OwnedHttpRequest::new("GET", "/v1/files/a/b/c.txt", Vec::new()), &state));
+    assert_eq!(resp_wild.body, b"wild:a/b/c.txt");
+
+    // Automatic HEAD -> GET fallback strips body but preserves headers and status.
+    let resp_head = block_on_ready(router.dispatch(OwnedHttpRequest::new("HEAD", "/v1/items/42", Vec::new()), &state));
+    assert_eq!(resp_head.status, "200 OK");
+    assert!(resp_head.body.is_empty());
+    assert!(resp_head.headers.contains_key("x-mw"));
+
+    // 405 Method Not Allowed includes Allow header.
+    let resp_405 = block_on_ready(router.dispatch(OwnedHttpRequest::new("DELETE", "/v1/items", Vec::new()), &state));
+    assert_eq!(resp_405.status, "405 Method Not Allowed");
+    assert_eq!(resp_405.headers.get("allow"), Some("POST"));
+
+    // 404 Not Found.
+    let resp_404 = block_on_ready(router.dispatch(OwnedHttpRequest::new("GET", "/missing", Vec::new()), &state));
+    assert_eq!(resp_404.status, "404 Not Found");
+
+    // Verify SendPortableRouter compiles as Send + Sync and dispatches identically.
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    let send_router = SendPortableRouter::<u64>::new().get("/ping/:n", |ctx, state| {
+        let base = *state;
+        async move {
+            let n: u64 = ctx.param_parse("n").unwrap_or(0);
+            HttpResponse::ok_text(format!("{}", base + n))
+        }
+    });
+    assert_send_sync(&send_router);
+    let resp_send = block_on_ready(send_router.dispatch(OwnedHttpRequest::new("GET", "/ping/7", Vec::new()), &100));
+    assert_eq!(resp_send.body, b"107");
 }

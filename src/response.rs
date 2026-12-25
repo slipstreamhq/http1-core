@@ -3,7 +3,10 @@
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write as _;
 
-use crate::codec::{encode_response, parse_query_param};
+use crate::{
+    codec::{Http1Error, encode_response_with_headers, parse_query_param},
+    headers::HeaderMap,
+};
 
 /// Owned, binary-safe inbound HTTP request value type for async service handlers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,11 +17,52 @@ pub struct OwnedHttpRequest {
     pub path: String,
     /// Full request target including optional query string.
     pub raw_path: String,
+    /// Validated case-insensitive request headers.
+    pub headers: HeaderMap,
     /// Raw request payload bytes (binary-safe).
     pub body: Vec<u8>,
 }
 
 impl OwnedHttpRequest {
+    /// Constructs an [`OwnedHttpRequest`] from `(method, raw_path, body)` with an empty [`HeaderMap`].
+    #[must_use]
+    pub fn new(
+        method: impl Into<String>,
+        raw_path: impl Into<String>,
+        body: impl Into<Vec<u8>>,
+    ) -> Self {
+        let raw_path = raw_path.into();
+        let path = String::from(raw_path.split('?').next().unwrap_or(&raw_path));
+        Self {
+            method: method.into(),
+            path,
+            raw_path,
+            headers: HeaderMap::new(),
+            body: body.into(),
+        }
+    }
+
+    /// Replaces this request's [`HeaderMap`].
+    #[must_use]
+    pub fn with_headers(mut self, headers: HeaderMap) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Populates [`Self::headers`] from a pre-validated raw HTTP/1.1 request head block.
+    #[must_use]
+    pub fn with_raw_headers(mut self, raw_head: &str) -> Self {
+        self.headers = HeaderMap::parse_raw_head_lossy(raw_head);
+        self
+    }
+
+    /// Case-insensitive header lookup against [`Self::headers`].
+    #[inline]
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name)
+    }
+
     /// Returns [`Self::body`] decoded as UTF-8 if valid UTF-8.
     #[inline]
     #[must_use]
@@ -42,6 +86,8 @@ pub struct HttpResponse {
     pub status: &'static str,
     /// MIME `Content-Type` header value.
     pub content_type: &'static str,
+    /// Optional additional validated response headers (`Allow`, `ETag`, `traceparent`, etc.).
+    pub headers: HeaderMap,
     /// Raw response body bytes.
     pub body: Vec<u8>,
 }
@@ -54,8 +100,29 @@ impl HttpResponse {
         Self {
             status,
             content_type,
+            headers: HeaderMap::new(),
             body: body.into(),
         }
+    }
+
+    /// Inserts a validated extra response header (replacing any existing case-insensitive match).
+    pub fn try_with_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<Self, Http1Error> {
+        self.headers.try_insert(name, value)?;
+        Ok(self)
+    }
+
+    /// Appends a validated extra response header (preserving multi-value headers like `Set-Cookie`).
+    pub fn try_with_appended_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<Self, Http1Error> {
+        self.headers.try_append(name, value)?;
+        Ok(self)
     }
 
     /// Builds a JSON response with `status` and `body`.
@@ -174,12 +241,13 @@ impl HttpResponse {
 
     /// Appends this response serialized as an HTTP/1.1 wire message into `out`.
     pub fn encode_wire(&self, keep_alive: bool, out: &mut Vec<u8>) {
-        encode_response(
+        encode_response_with_headers(
             self.status,
             self.content_type,
             &self.body,
             keep_alive,
             Some("no-store"),
+            self.headers.as_slice(),
             out,
         );
     }

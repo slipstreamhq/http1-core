@@ -379,6 +379,80 @@ pub fn encode_response_head(
     }
 }
 
+/// Appends an HTTP/1.1 response header block with optional extra headers into `out`.
+///
+/// Framing headers (`Content-Length`, `Content-Type`, `Connection`, `Transfer-Encoding`)
+/// and any entries containing invalid header syntax are skipped to preserve wire framing safety.
+pub fn encode_response_head_with_headers(
+    status: &str,
+    content_type: &str,
+    body_len: usize,
+    keep_alive: bool,
+    cache_control: Option<&str>,
+    extra_headers: &[(String, String)],
+    out: &mut Vec<u8>,
+) {
+    out.reserve(128 + extra_headers.len() * 32);
+    out.extend_from_slice(b"HTTP/1.1 ");
+    out.extend_from_slice(status.as_bytes());
+    out.extend_from_slice(b"\r\nContent-Type: ");
+    out.extend_from_slice(content_type.as_bytes());
+    out.extend_from_slice(b"\r\nContent-Length: ");
+    push_usize_ascii_bytes(out, body_len);
+    let has_custom_cc = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+    if !has_custom_cc
+        && let Some(cc) = cache_control
+    {
+        out.extend_from_slice(b"\r\nCache-Control: ");
+        out.extend_from_slice(cc.as_bytes());
+    }
+    for (name, val) in extra_headers {
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("content-type")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        if validate_header_name(name).is_ok() && validate_header_value(name, val).is_ok() {
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(val.as_bytes());
+        }
+    }
+    if keep_alive {
+        out.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
+    } else {
+        out.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    }
+}
+
+/// Appends a complete HTTP/1.1 response with optional extra headers into `out`.
+pub fn encode_response_with_headers(
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    keep_alive: bool,
+    cache_control: Option<&str>,
+    extra_headers: &[(String, String)],
+    out: &mut Vec<u8>,
+) {
+    out.reserve(128 + body.len() + extra_headers.len() * 32);
+    encode_response_head_with_headers(
+        status,
+        content_type,
+        body.len(),
+        keep_alive,
+        cache_control,
+        extra_headers,
+        out,
+    );
+    out.extend_from_slice(body);
+}
+
 /// Appends a complete HTTP/1.1 response (header block + body) into `out`.
 pub fn encode_response(
     status: &str,
@@ -629,11 +703,30 @@ impl ChunkedBodyDecoder {
         matches!(self.step, ChunkStep::Done)
     }
 
+    /// Returns total decoded payload bytes emitted so far.
+    #[inline]
+    #[must_use]
+    pub const fn decoded_len(&self) -> usize {
+        self.decoded_len
+    }
+
     /// Consumes available bytes from `raw`, appending decoded payload bytes
     /// into `out` and draining consumed wire bytes from the front of `raw`.
     ///
     /// Returns `Ok(true)` once the terminating chunk and trailers are complete.
     pub fn advance(&mut self, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bool, Http1Error> {
+        let mut ignored_trailers = None;
+        self.advance_with_trailers(raw, out, &mut ignored_trailers)
+    }
+
+    /// Same as [`Self::advance`], additionally capturing any raw trailer block
+    /// into `trailers_out` when the terminating chunk includes HTTP trailers.
+    pub(crate) fn advance_with_trailers(
+        &mut self,
+        raw: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+        trailers_out: &mut Option<String>,
+    ) -> Result<bool, Http1Error> {
         if matches!(self.step, ChunkStep::Done) {
             return Ok(true);
         }
@@ -721,6 +814,9 @@ impl ChunkedBodyDecoder {
                             break Err(Http1Error::HeaderTooLarge {
                                 limit: self.max_trailer_bytes,
                             });
+                        }
+                        if end > 0 {
+                            *trailers_out = Some(crate::stream::decode_utf8_trailers(&rem[..end])?);
                         }
                         pos += end + 4;
                         self.step = ChunkStep::Done;
